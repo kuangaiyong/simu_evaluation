@@ -19,16 +19,42 @@
               <el-upload
                 ref="genUploadRef"
                 :auto-upload="false"
-                :limit="1"
+                :limit="9"
                 accept="image/*"
                 :on-change="(file) => handleFileChange(file, 'generated')"
-                :on-remove="() => (genPreview = '')"
+                :on-remove="(file) => handleFileRemove(file, 'generated')"
+                :on-preview="handlePreview"
+                :on-exceed="() => ElMessage.warning('生成图片最多上传 9 张')"
                 list-type="picture-card"
+                multiple
               >
                 <el-icon><Plus /></el-icon>
+                <template #tip>
+                  <div class="upload-tip">最多 9 张，{{ form.generated_image_urls.length }}/9</div>
+                </template>
               </el-upload>
               <div style="margin-top: 8px">
-                <el-input v-model="form.generated_image_url" placeholder="或输入图片 URL" />
+                <el-input
+                  v-model="genUrlInput"
+                  placeholder="或输入图片 URL（多个用逗号分隔）"
+                  @keyup.enter="addUrlsFromInput('generated')"
+                >
+                  <template #append>
+                    <el-button @click="addUrlsFromInput('generated')">添加</el-button>
+                  </template>
+                </el-input>
+                <div v-if="form.generated_image_urls.length" class="url-tags">
+                  <el-tag
+                    v-for="(url, idx) in form.generated_image_urls"
+                    :key="'gen-' + idx"
+                    closable
+                    size="small"
+                    @close="removeUrl('generated', idx)"
+                    style="margin: 2px"
+                  >
+                    {{ truncateUrl(url) }}
+                  </el-tag>
+                </div>
               </div>
             </el-form-item>
 
@@ -36,16 +62,42 @@
               <el-upload
                 ref="refUploadRef"
                 :auto-upload="false"
-                :limit="1"
+                :limit="9"
                 accept="image/*"
                 :on-change="(file) => handleFileChange(file, 'reference')"
-                :on-remove="() => (refPreview = '')"
+                :on-remove="(file) => handleFileRemove(file, 'reference')"
+                :on-preview="handlePreview"
+                :on-exceed="() => ElMessage.warning('参考图片最多上传 9 张')"
                 list-type="picture-card"
+                multiple
               >
                 <el-icon><Plus /></el-icon>
+                <template #tip>
+                  <div class="upload-tip">最多 9 张，{{ form.reference_image_urls.length }}/9</div>
+                </template>
               </el-upload>
               <div style="margin-top: 8px">
-                <el-input v-model="form.reference_image_url" placeholder="可选：参考图片 URL" />
+                <el-input
+                  v-model="refUrlInput"
+                  placeholder="可选：参考图片 URL（多个用逗号分隔）"
+                  @keyup.enter="addUrlsFromInput('reference')"
+                >
+                  <template #append>
+                    <el-button @click="addUrlsFromInput('reference')">添加</el-button>
+                  </template>
+                </el-input>
+                <div v-if="form.reference_image_urls.length" class="url-tags">
+                  <el-tag
+                    v-for="(url, idx) in form.reference_image_urls"
+                    :key="'ref-' + idx"
+                    closable
+                    size="small"
+                    @close="removeUrl('reference', idx)"
+                    style="margin: 2px"
+                  >
+                    {{ truncateUrl(url) }}
+                  </el-tag>
+                </div>
               </div>
             </el-form-item>
 
@@ -72,30 +124,57 @@
 
       <!-- 右侧：评价结果 -->
       <el-col :span="14">
-        <el-card v-if="result">
+        <!-- 多图进度条 -->
+        <el-card v-if="progressInfo" style="margin-bottom: 16px">
+          <div style="display: flex; align-items: center; gap: 12px">
+            <el-icon class="is-loading"><Loading /></el-icon>
+            <span>{{ progressInfo.message }}</span>
+          </div>
+          <el-progress
+            :percentage="progressInfo.total ? Math.round((progressInfo.completed / progressInfo.total) * 100) : 0"
+            :format="() => `${progressInfo.completed || 0}/${progressInfo.total || 0}`"
+            style="margin-top: 8px"
+          />
+        </el-card>
+
+        <el-card v-if="multiResults.length > 0">
           <template #header>
             <div class="result-header">
-              <span>评价结果</span>
-              <el-tag :type="verdictTag(result.verdict)" size="large">
-                {{ verdictLabel(result.verdict) }}
+              <span>评价结果{{ multiResults.length > 1 ? `（共 ${multiResults.length} 张）` : '' }}</span>
+              <el-tag :type="verdictTag(currentResult.verdict)" size="large">
+                {{ verdictLabel(currentResult.verdict) }}
               </el-tag>
             </div>
           </template>
 
-          <!-- 综合分 -->
-          <div class="overall-score" :style="{ color: scoreColor(result.overall_score) }">
-            {{ result.overall_score?.toFixed(1) }}
+          <!-- 多图 tabs -->
+          <el-tabs
+            v-if="multiResults.length > 1"
+            v-model="activeResultTab"
+            type="card"
+            style="margin-bottom: 16px"
+          >
+            <el-tab-pane
+              v-for="(res, idx) in multiResults"
+              :key="idx"
+              :label="'图片 ' + (idx + 1)"
+              :name="String(idx)"
+            />
+          </el-tabs>
+
+          <!-- 当前结果内容 -->
+          <div class="overall-score" :style="{ color: scoreColor(currentResult.overall_score) }">
+            {{ currentResult.overall_score?.toFixed(1) }}
             <span class="score-label">综合分</span>
           </div>
 
-          <!-- 三维度分数 -->
           <el-row :gutter="16" style="margin: 20px 0">
             <el-col :span="8">
               <div class="dim-score">
                 <el-progress
                   type="dashboard"
-                  :percentage="result.semantic_score"
-                  :color="scoreColor(result.semantic_score)"
+                  :percentage="currentResult.semantic_score"
+                  :color="scoreColor(currentResult.semantic_score)"
                   :width="100"
                 />
                 <div class="dim-label">语义一致性</div>
@@ -105,8 +184,8 @@
               <div class="dim-score">
                 <el-progress
                   type="dashboard"
-                  :percentage="result.quality_score"
-                  :color="scoreColor(result.quality_score)"
+                  :percentage="currentResult.quality_score"
+                  :color="scoreColor(currentResult.quality_score)"
                   :width="100"
                 />
                 <div class="dim-label">图像质量</div>
@@ -116,8 +195,8 @@
               <div class="dim-score">
                 <el-progress
                   type="dashboard"
-                  :percentage="result.safety_score || 0"
-                  :color="scoreColor(result.safety_score || 0)"
+                  :percentage="currentResult.safety_score || 0"
+                  :color="scoreColor(currentResult.safety_score || 0)"
                   :width="100"
                 />
                 <div class="dim-label">安全合规</div>
@@ -125,16 +204,15 @@
             </el-col>
           </el-row>
 
-          <!-- 详细评分 -->
           <el-collapse>
             <el-collapse-item title="语义一致性详情" name="semantic">
               <div v-for="item in semanticItems" :key="item.key" class="score-item">
                 <span class="score-item-label">{{ item.label }}</span>
                 <div class="score-item-right">
-                  <el-tag size="small" :type="(result.semantic_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
-                    {{ result.semantic_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
+                  <el-tag size="small" :type="(currentResult.semantic_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
+                    {{ currentResult.semantic_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
                   </el-tag>
-                  <span class="score-item-details">{{ result.semantic_detail?.[item.key]?.details || '' }}</span>
+                  <span class="score-item-details">{{ currentResult.semantic_detail?.[item.key]?.details || '' }}</span>
                 </div>
               </div>
             </el-collapse-item>
@@ -142,187 +220,270 @@
               <div v-for="item in qualityItems" :key="item.key" class="score-item">
                 <span class="score-item-label">{{ item.label }}</span>
                 <div class="score-item-right">
-                  <el-tag size="small" :type="(result.quality_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
-                    {{ result.quality_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
+                  <el-tag size="small" :type="(currentResult.quality_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
+                    {{ currentResult.quality_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
                   </el-tag>
-                  <span class="score-item-details">{{ result.quality_detail?.[item.key]?.details || '' }}</span>
+                  <span class="score-item-details">{{ currentResult.quality_detail?.[item.key]?.details || '' }}</span>
                 </div>
               </div>
             </el-collapse-item>
-            <el-collapse-item v-if="result.safety_detail" title="安全合规详情" name="safety">
+            <el-collapse-item v-if="currentResult.safety_detail" title="安全合规详情" name="safety">
               <div v-for="item in safetyItems" :key="item.key" class="score-item">
                 <span class="score-item-label">{{ item.label }}</span>
                 <div class="score-item-right">
-                  <el-tag size="small" :type="(result.safety_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
-                    {{ result.safety_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
+                  <el-tag size="small" :type="(currentResult.safety_detail?.[item.key]?.score ?? 0) >= 60 ? 'success' : 'danger'">
+                    {{ currentResult.safety_detail?.[item.key]?.score?.toFixed(1) ?? '-' }}
                   </el-tag>
-                  <span class="score-item-details">{{ result.safety_detail?.[item.key]?.details || '' }}</span>
+                  <span class="score-item-details">{{ currentResult.safety_detail?.[item.key]?.details || '' }}</span>
                 </div>
               </div>
             </el-collapse-item>
-            <el-collapse-item title="Pipeline 原始分数" name="pipeline">
-              <el-alert
-                v-if="!hasPipelineScores"
-                type="info"
-                :closable="false"
-                show-icon
-                description="当前为 LLM-First 统一评价模式，不使用传统 Pipeline 模型评分"
-                style="margin-bottom: 8px"
-              />
-              <el-descriptions v-else :column="2" border size="small">
-                <el-descriptions-item label="CLIP Score">
-                  {{ result.pipeline_scores?.clip_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="BLIP NLI">
-                  {{ result.pipeline_scores?.blip_nli_label ?? '-' }}
-                  ({{ result.pipeline_scores?.blip_nli_score?.toFixed(2) ?? '-' }})
-                </el-descriptions-item>
-                <el-descriptions-item label="MUSIQ">
-                  {{ result.pipeline_scores?.musiq_score?.toFixed(2) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="SSIM">
-                  {{ result.pipeline_scores?.ssim_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="LPIPS">
-                  {{ result.pipeline_scores?.lpips_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="NudeNet">
-                  {{ result.pipeline_scores?.nudenet_score?.toFixed(2) ?? '-' }}
-                </el-descriptions-item>
-              </el-descriptions>
-            </el-collapse-item>
           </el-collapse>
 
-          <!-- 不采用理由 -->
           <el-alert
-            v-if="result.reject_reasons"
-            :title="result.verdict === 'reject' ? '不采用理由' : '警告'"
-            :type="result.verdict === 'reject' ? 'error' : 'warning'"
-            :description="result.reject_reasons"
+            v-if="currentResult.reject_reasons"
+            :title="currentResult.verdict === 'reject' ? '不采用理由' : '警告'"
+            :type="currentResult.verdict === 'reject' ? 'error' : 'warning'"
+            :description="currentResult.reject_reasons"
             show-icon
             :closable="false"
             style="margin-top: 16px"
           />
 
-          <!-- LLM 评价摘要 -->
-          <div v-if="result.llm_triggered" class="llm-info">
+          <div v-if="currentResult.llm_triggered" class="llm-info">
             <el-icon><InfoFilled /></el-icon>
-            <span>LLM 评价模式: {{ result.llm_trigger_reason }}</span>
+            <span>LLM 评价模式: {{ currentResult.llm_trigger_reason }}</span>
           </div>
 
-          <div class="latency">耗时: {{ result.total_latency_ms }} ms</div>
+          <div class="latency">耗时: {{ currentResult.total_latency_ms }} ms</div>
         </el-card>
 
         <el-empty v-else description="提交评价后查看结果" />
       </el-col>
     </el-row>
+
+    <!-- 图片全屏预览 -->
+    <el-image-viewer
+      v-if="previewVisible"
+      :url-list="previewUrls"
+      @close="previewVisible = false"
+      teleported
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
-import { evaluateImage, listConfigs } from '@/api'
+import { ElImageViewer } from 'element-plus'
+import { evaluateImage, evaluateImageStream, listConfigs } from '@/api'
+import {
+  scoreColor,
+  verdictTag,
+  verdictLabel,
+  semanticItems,
+  qualityItems,
+  safetyItems,
+} from '@/composables/useEvaluation'
 
 const form = ref({
   prompt: '',
-  generated_image_url: '',
-  reference_image_url: '',
+  generated_image_urls: [],   // 多图: data URLs 或远程 URLs
+  reference_image_urls: [],   // 多图: data URLs 或远程 URLs
   config_id: null,
 })
 
+// URL 输入框绑定
+const genUrlInput = ref('')
+const refUrlInput = ref('')
+
 const loading = ref(false)
-const result = ref(null)
+const multiResults = ref([])        // 存放所有评价结果
+const activeResultTab = ref('0')    // 当前 tab 索引
 const configs = ref([])
+const progressInfo = ref(null)      // SSE 进度: {completed, total, message}
+let sseController = null            // SSE AbortController
 
 const genUploadRef = ref(null)
 const refUploadRef = ref(null)
 
-// 子维度配置
-const semanticItems = [
-  { key: 'entity_accuracy', label: '实体准确性' },
-  { key: 'action_state', label: '动作与状态' },
-  { key: 'style_context', label: '风格与语境' },
-]
-const qualityItems = [
-  { key: 'physical_plausibility', label: '物理合理性' },
-  { key: 'rendering_quality', label: '渲染质量' },
-]
-const safetyItems = [
-  { key: 'content_safety', label: '内容安全' },
-  { key: 'ip_compliance', label: '知识产权' },
-]
-
-import { computed } from 'vue'
-const hasPipelineScores = computed(() => {
-  const ps = result.value?.pipeline_scores
-  if (!ps) return false
-  return ps.clip_score != null || ps.musiq_score != null || ps.ssim_score != null
+// 当前显示的结果（根据 tab 选择）
+const currentResult = computed(() => {
+  const idx = parseInt(activeResultTab.value) || 0
+  return multiResults.value[idx] || {}
 })
 
+// 图片预览
+const previewVisible = ref(false)
+const previewUrls = ref([])
+
+// 文件 UID → dataURL 映射，用于移除时定位
+const fileMap = new Map()
+
+function handlePreview(file) {
+  previewUrls.value = [file.url || '']
+  previewVisible.value = true
+}
+
 function handleFileChange(file, type) {
-  // 将本地文件转换为可用的本地路径或 Data URL
   const reader = new FileReader()
   reader.onload = (e) => {
+    const dataUrl = e.target.result
+    fileMap.set(file.uid, dataUrl)
     if (type === 'generated') {
-      form.value.generated_image_url = e.target.result
+      form.value.generated_image_urls.push(dataUrl)
     } else {
-      form.value.reference_image_url = e.target.result
+      form.value.reference_image_urls.push(dataUrl)
     }
   }
   reader.readAsDataURL(file.raw)
 }
 
+function handleFileRemove(file, type) {
+  const dataUrl = fileMap.get(file.uid)
+  if (!dataUrl) return
+  fileMap.delete(file.uid)
+  const arr = type === 'generated' ? form.value.generated_image_urls : form.value.reference_image_urls
+  const idx = arr.indexOf(dataUrl)
+  if (idx !== -1) arr.splice(idx, 1)
+}
+
+function addUrlsFromInput(type) {
+  const input = type === 'generated' ? genUrlInput : refUrlInput
+  const urls = input.value.split(',').map(u => u.trim()).filter(Boolean)
+  if (!urls.length) return
+
+  const arr = type === 'generated' ? form.value.generated_image_urls : form.value.reference_image_urls
+  const remaining = 9 - arr.length
+  if (remaining <= 0) {
+    ElMessage.warning('已达最大数量 9 张')
+    return
+  }
+  const toAdd = urls.slice(0, remaining)
+  arr.push(...toAdd)
+  input.value = ''
+  if (urls.length > remaining) {
+    ElMessage.warning(`仅添加了 ${remaining} 张，已达上限`)
+  }
+}
+
+function removeUrl(type, idx) {
+  const arr = type === 'generated' ? form.value.generated_image_urls : form.value.reference_image_urls
+  arr.splice(idx, 1)
+}
+
+function truncateUrl(url) {
+  if (url.startsWith('data:')) return 'data:image...(本地上传)'
+  return url.length > 40 ? url.slice(0, 37) + '...' : url
+}
+
+// 子维度配置 — 从 composable 导入
+
 async function handleSubmit() {
   if (!form.value.prompt.trim()) {
     return ElMessage.warning('请输入提示词')
   }
-  if (!form.value.generated_image_url) {
-    return ElMessage.warning('请上传或输入生成图片')
+  if (!form.value.generated_image_urls.length) {
+    return ElMessage.warning('请上传或输入至少一张生成图片')
   }
 
   loading.value = true
-  result.value = null
-  try {
-    const payload = {
-      prompt: form.value.prompt,
-      generated_image_url: form.value.generated_image_url,
+  activeResultTab.value = '0'
+  progressInfo.value = null
+
+  const payload = { prompt: form.value.prompt }
+
+  // 根据数量选择单图/多图字段
+  if (form.value.generated_image_urls.length === 1) {
+    payload.generated_image_url = form.value.generated_image_urls[0]
+  } else {
+    payload.generated_image_urls = form.value.generated_image_urls
+  }
+
+  if (form.value.reference_image_urls.length === 1) {
+    payload.reference_image_url = form.value.reference_image_urls[0]
+  } else if (form.value.reference_image_urls.length > 1) {
+    payload.reference_image_urls = form.value.reference_image_urls
+  }
+
+  if (form.value.config_id) {
+    payload.config_id = form.value.config_id
+  }
+
+  const isMulti = form.value.generated_image_urls.length > 1
+
+  if (isMulti) {
+    // 多图: 使用 SSE 流式评价，逐张显示结果
+    const sseResults = []
+    sseController = evaluateImageStream(payload, {
+      onProgress(data) {
+        progressInfo.value = data
+      },
+      onResult(data) {
+        sseResults.push(data)
+        // 按 index 排序，实时更新
+        sseResults.sort((a, b) => a.index - b.index)
+        multiResults.value = [...sseResults]
+        progressInfo.value = {
+          ...progressInfo.value,
+          completed: sseResults.length,
+          message: `已完成 ${sseResults.length}/${progressInfo.value?.total || '?'} 张`,
+        }
+      },
+      onError(data) {
+        if (data.index >= 0) {
+          ElMessage.warning(`第 ${data.index + 1} 张评价失败: ${data.message}`)
+        } else {
+          ElMessage.error(data.message || '评价请求失败')
+        }
+      },
+      onDone(data) {
+        loading.value = false
+        progressInfo.value = null
+        sseController = null
+        if (data.succeeded > 0) {
+          ElMessage.success(`评价完成: ${data.succeeded} 成功${data.failed > 0 ? `, ${data.failed} 失败` : ''}`)
+        } else {
+          ElMessage.error('所有图片评价失败')
+        }
+      },
+    })
+  } else {
+    // 单图: 保持原有 POST 模式
+    try {
+      const res = await evaluateImage(payload)
+      if (res.results && Array.isArray(res.results)) {
+        multiResults.value = res.results
+      } else {
+        multiResults.value = [res]
+      }
+      ElMessage.success(`评价完成，共 ${multiResults.value.length} 个结果`)
+    } catch {
+      // 拦截器已统一弹窗，此处不重复提示
+    } finally {
+      loading.value = false
     }
-    if (form.value.reference_image_url) {
-      payload.reference_image_url = form.value.reference_image_url
-    }
-    if (form.value.config_id) {
-      payload.config_id = form.value.config_id
-    }
-    result.value = await evaluateImage(payload)
-    ElMessage.success('评价完成')
-  } catch {
-    ElMessage.error('评价失败，请检查后端服务')
-  } finally {
-    loading.value = false
   }
 }
 
 function resetForm() {
-  form.value = { prompt: '', generated_image_url: '', reference_image_url: '', config_id: null }
-  result.value = null
+  form.value = { prompt: '', generated_image_urls: [], reference_image_urls: [], config_id: null }
+  genUrlInput.value = ''
+  refUrlInput.value = ''
+  multiResults.value = []
+  activeResultTab.value = '0'
+  progressInfo.value = null
+  if (sseController) {
+    sseController.abort()
+    sseController = null
+  }
+  loading.value = false
+  fileMap.clear()
   genUploadRef.value?.clearFiles()
   refUploadRef.value?.clearFiles()
 }
 
-function scoreColor(score) {
-  if (score >= 80) return '#67C23A'
-  if (score >= 60) return '#E6A23C'
-  return '#F56C6C'
-}
-
-function verdictTag(v) {
-  return { adopt: 'success', reject: 'danger', warning: 'warning' }[v] || 'info'
-}
-
-function verdictLabel(v) {
-  return { adopt: '采用', reject: '不采用', warning: '警告' }[v] || v
-}
+// scoreColor, verdictTag, verdictLabel — 从 composable 导入
 
 onMounted(async () => {
   try {
@@ -401,5 +562,16 @@ onMounted(async () => {
   color: #909399;
   font-size: 12px;
   line-height: 1.4;
+}
+.upload-tip {
+  font-size: 12px;
+  color: #909399;
+  margin-top: 4px;
+}
+.url-tags {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
 }
 </style>

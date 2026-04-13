@@ -2,7 +2,10 @@
   <div class="result-detail-page" v-loading="loading">
     <el-page-header @back="$router.back()" style="margin-bottom: 20px">
       <template #content>
-        <span>评价详情 #{{ resultId }}</span>
+        <div style="display: flex; align-items: center; gap: 12px">
+          <span>评价详情 #{{ resultId }}</span>
+          <el-button type="danger" size="small" @click="handleDelete">删除</el-button>
+        </div>
       </template>
     </el-page-header>
 
@@ -13,7 +16,7 @@
           <el-card>
             <template #header>生成图片</template>
             <el-image
-              v-if="result.generated_image_url && !result.generated_image_url.startsWith('data:')"
+              v-if="result.generated_image_url"
               :src="result.generated_image_url"
               fit="contain"
               style="width: 100%; max-height: 400px"
@@ -24,20 +27,35 @@
           </el-card>
         </el-col>
 
-        <el-col :span="8" v-if="result.reference_image_url">
+        <el-col :span="8" v-if="referenceUrls.length">
           <el-card>
-            <template #header>参考图片</template>
+            <template #header>参考图片{{ referenceUrls.length > 1 ? ` (${referenceUrls.length} 张)` : '' }}</template>
+            <!-- 单张参考图 -->
             <el-image
-              :src="result.reference_image_url"
+              v-if="referenceUrls.length === 1"
+              :src="referenceUrls[0]"
               fit="contain"
               style="width: 100%; max-height: 400px"
-              :preview-src-list="[result.reference_image_url]"
+              :preview-src-list="referenceUrls"
               preview-teleported
             />
+            <!-- 多张参考图网格 -->
+            <div v-else class="ref-images-grid">
+              <el-image
+                v-for="(url, idx) in referenceUrls"
+                :key="idx"
+                :src="url"
+                fit="cover"
+                class="ref-image-item"
+                :preview-src-list="referenceUrls"
+                :initial-index="idx"
+                preview-teleported
+              />
+            </div>
           </el-card>
         </el-col>
 
-        <el-col :span="result.reference_image_url ? 8 : 16">
+        <el-col :span="referenceUrls.length ? 8 : 16">
           <el-card>
             <template #header>
               <div class="verdict-header">
@@ -162,60 +180,9 @@
         </el-col>
       </el-row>
 
-      <!-- Pipeline 原始数据 + 雷达图 -->
+      <!-- 雷达图 -->
       <el-row :gutter="20" style="margin-top: 20px">
-        <el-col :span="12">
-          <el-card>
-            <template #header>Pipeline 原始分数</template>
-            <el-alert
-              v-if="!hasPipelineScores"
-              type="info"
-              :closable="false"
-              show-icon
-              description="当前为 LLM-First 统一评价模式，不使用传统 Pipeline 模型评分"
-              style="margin-bottom: 8px"
-            />
-            <template v-else>
-              <el-descriptions :column="2" border>
-                <el-descriptions-item label="CLIP Score">
-                  {{ result.pipeline_scores?.clip_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="BLIP NLI">
-                  {{ result.pipeline_scores?.blip_nli_label ?? '-' }}
-                  ({{ result.pipeline_scores?.blip_nli_score?.toFixed(3) ?? '-' }})
-                </el-descriptions-item>
-                <el-descriptions-item label="MUSIQ Score">
-                  {{ result.pipeline_scores?.musiq_score?.toFixed(2) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="SSIM">
-                  {{ result.pipeline_scores?.ssim_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="LPIPS">
-                  {{ result.pipeline_scores?.lpips_score?.toFixed(4) ?? '-' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="NudeNet">
-                  {{ result.pipeline_scores?.nudenet_score?.toFixed(3) ?? '-' }}
-                </el-descriptions-item>
-              </el-descriptions>
-              <el-descriptions :column="1" border style="margin-top: 12px">
-                <el-descriptions-item label="手部检查">
-                  <pre v-if="result.pipeline_scores?.hand_check" style="margin: 0; font-size: 12px">{{
-                    JSON.stringify(result.pipeline_scores.hand_check, null, 2)
-                  }}</pre>
-                  <span v-else>-</span>
-                </el-descriptions-item>
-                <el-descriptions-item label="OCR 检测">
-                  <pre v-if="result.pipeline_scores?.ocr_detections" style="margin: 0; font-size: 12px">{{
-                    JSON.stringify(result.pipeline_scores.ocr_detections, null, 2)
-                  }}</pre>
-                  <span v-else>-</span>
-                </el-descriptions-item>
-              </el-descriptions>
-            </template>
-          </el-card>
-        </el-col>
-
-        <el-col :span="12">
+        <el-col :span="24">
           <el-card>
             <template #header>维度雷达图</template>
             <div ref="radarRef" class="chart-box"></div>
@@ -227,11 +194,6 @@
       <el-card style="margin-top: 20px">
         <template #header>评价元数据</template>
         <el-descriptions :column="2" border>
-          <el-descriptions-item label="评价模式">
-            <el-tag :type="result.llm_triggered ? 'warning' : 'info'" size="small">
-              {{ result.llm_triggered ? 'LLM-First 统一评价' : '传统 Pipeline' }}
-            </el-tag>
-          </el-descriptions-item>
           <el-descriptions-item label="评价时间">{{ formatTime(result.created_at) || '-' }}</el-descriptions-item>
           <el-descriptions-item label="总耗时">{{ result.total_latency_ms }} ms</el-descriptions-item>
           <el-descriptions-item label="决策结论">
@@ -249,12 +211,23 @@
 </template>
 
 <script setup>
-import { ref, onMounted, nextTick, onBeforeUnmount, computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, computed, onMounted, nextTick, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import * as echarts from 'echarts'
-import { getResult } from '@/api'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { getResult, deleteResult } from '@/api'
+import {
+  scoreColor,
+  verdictTag,
+  verdictLabel,
+  formatTime,
+  semanticItems,
+  qualityItems,
+  safetyItems,
+} from '@/composables/useEvaluation'
 
 const route = useRoute()
+const router = useRouter()
 const resultId = route.params.id
 
 const result = ref(null)
@@ -262,26 +235,28 @@ const loading = ref(true)
 const radarRef = ref(null)
 let radarChart = null
 
-// 子维度配置
-const semanticItems = [
-  { key: 'entity_accuracy', label: '实体准确性' },
-  { key: 'action_state', label: '动作与状态' },
-  { key: 'style_context', label: '风格与语境' },
-]
-const qualityItems = [
-  { key: 'physical_plausibility', label: '物理合理性' },
-  { key: 'rendering_quality', label: '渲染质量' },
-]
-const safetyItems = [
-  { key: 'content_safety', label: '内容安全' },
-  { key: 'ip_compliance', label: '知识产权' },
-]
-
-const hasPipelineScores = computed(() => {
-  const ps = result.value?.pipeline_scores
-  if (!ps) return false
-  return ps.clip_score != null || ps.musiq_score != null || ps.ssim_score != null
+// 参考图片列表: 优先使用新 reference_image_urls 数组，回退到旧 reference_image_url
+const referenceUrls = computed(() => {
+  if (!result.value) return []
+  if (result.value.reference_image_urls?.length) return result.value.reference_image_urls
+  if (result.value.reference_image_url) return [result.value.reference_image_url]
+  return []
 })
+
+// 子维度配置 — 从 composable 导入
+
+async function handleDelete() {
+  try {
+    await ElMessageBox.confirm('确定要删除这条评价结果吗？删除后不可恢复。', '确认删除', {
+      type: 'warning',
+    })
+    await deleteResult(resultId)
+    ElMessage.success('删除成功')
+    router.push('/results')
+  } catch {
+    // 用户取消
+  }
+}
 
 async function loadResult() {
   loading.value = true
@@ -339,23 +314,7 @@ function renderRadar() {
   })
 }
 
-function scoreColor(score) {
-  if (score >= 80) return '#67C23A'
-  if (score >= 60) return '#E6A23C'
-  return '#F56C6C'
-}
-
-function verdictTag(v) {
-  return { adopt: 'success', reject: 'danger', warning: 'warning' }[v] || 'info'
-}
-
-function verdictLabel(v) {
-  return { adopt: '采用', reject: '不采用', warning: '警告' }[v] || v
-}
-
-function formatTime(t) {
-  return t ? new Date(t).toLocaleString('zh-CN') : ''
-}
+// scoreColor, verdictTag, verdictLabel, formatTime — 从 composable 导入
 
 function handleResize() {
   radarChart?.resize()
@@ -431,5 +390,16 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   max-width: 240px;
   text-align: right;
+}
+.ref-images-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+}
+.ref-image-item {
+  width: 100%;
+  height: 120px;
+  border-radius: 4px;
+  cursor: pointer;
 }
 </style>

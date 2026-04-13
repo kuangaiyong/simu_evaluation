@@ -130,52 +130,65 @@ async def _evaluate_single(
     item: dict,
     weights, thresholds, safety_enabled,
 ):
-    """评价单张图片并保存结果"""
+    """评价单张图片并保存结果（支持多参考图）"""
     from app.core.database import async_session_factory
     from app.models.evaluation import EvaluationResult
     from app.utils.image import load_image, save_base64_image
 
     prompt = item["prompt"]
-    gen_url = item["generated_image_url"]
-    ref_url = item.get("reference_image_url")
+    # 兼容新旧格式
+    gen_urls = item.get("generated_image_urls") or []
+    if not gen_urls and item.get("generated_image_url"):
+        gen_urls = [item["generated_image_url"]]
 
-    generated_image = await load_image(gen_url)
-    reference_image = await load_image(ref_url) if ref_url else None
+    ref_urls = item.get("reference_image_urls") or []
+    if not ref_urls and item.get("reference_image_url"):
+        ref_urls = [item["reference_image_url"]]
 
-    result = await orchestrator.evaluate(
-        prompt=prompt,
-        generated_image=generated_image,
-        reference_image=reference_image,
-        weights=weights,
-        thresholds=thresholds,
-        safety_enabled=safety_enabled,
-    )
+    # 加载参考图
+    reference_images = []
+    saved_ref_urls = []
+    for ref_url in ref_urls:
+        ref_img = await load_image(ref_url)
+        reference_images.append(ref_img)
+        saved_ref_urls.append(save_base64_image(ref_url))
 
-    # 保存 base64 图片为文件
-    saved_gen_url = save_base64_image(gen_url)
-    saved_ref_url = save_base64_image(ref_url) if ref_url else None
+    # 逐张生成图评价
+    for gen_url in gen_urls:
+        generated_image = await load_image(gen_url)
+        saved_gen_url = save_base64_image(gen_url)
 
-    # 保存结果
-    async with async_session_factory() as db:
-        record = EvaluationResult(
-            task_id=task_id,
+        result = await orchestrator.evaluate(
             prompt=prompt,
-            generated_image_url=saved_gen_url,
-            reference_image_url=saved_ref_url,
-            semantic_score=result["semantic_score"],
-            quality_score=result["quality_score"],
-            safety_score=result["safety_score"],
-            overall_score=result["overall_score"],
-            semantic_detail=result["semantic_detail"],
-            quality_detail=result["quality_detail"],
-            safety_detail=result["safety_detail"],
-            llm_triggered=result["llm_triggered"],
-            llm_trigger_reason=result["llm_trigger_reason"],
-            llm_detail=result.get("llm_detail"),
-            verdict=result["verdict"],
-            reject_reasons=result["reject_reasons"],
-            pipeline_latency=result["pipeline_latency"],
-            total_latency_ms=result["total_latency_ms"],
+            generated_image=generated_image,
+            reference_images=reference_images if reference_images else None,
+            weights=weights,
+            thresholds=thresholds,
+            safety_enabled=safety_enabled,
         )
-        db.add(record)
-        await db.commit()
+
+        # 保存结果
+        async with async_session_factory() as db:
+            record = EvaluationResult(
+                task_id=task_id,
+                prompt=prompt,
+                generated_image_url=saved_gen_url,
+                reference_image_url=saved_ref_urls[0] if saved_ref_urls else None,
+                reference_image_urls=saved_ref_urls if saved_ref_urls else None,
+                semantic_score=result["semantic_score"],
+                quality_score=result["quality_score"],
+                safety_score=result["safety_score"],
+                overall_score=result["overall_score"],
+                semantic_detail=result["semantic_detail"],
+                quality_detail=result["quality_detail"],
+                safety_detail=result["safety_detail"],
+                llm_triggered=result["llm_triggered"],
+                llm_trigger_reason=result["llm_trigger_reason"],
+                llm_detail=result.get("llm_detail"),
+                verdict=result["verdict"],
+                reject_reasons=result["reject_reasons"],
+                pipeline_latency=result["pipeline_latency"],
+                total_latency_ms=result["total_latency_ms"],
+            )
+            db.add(record)
+            await db.commit()

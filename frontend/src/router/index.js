@@ -37,6 +37,12 @@ const routes = [
     component: () => import('@/views/Config.vue'),
     meta: { title: '配置中心' },
   },
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'NotFound',
+    component: () => import('@/views/NotFound.vue'),
+    meta: { title: '页面未找到' },
+  },
 ]
 
 const router = createRouter({

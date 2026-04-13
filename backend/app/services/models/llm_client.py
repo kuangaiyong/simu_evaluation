@@ -24,6 +24,21 @@ settings = get_settings()
 MAX_RETRY_ATTEMPTS = 3
 MAX_TIMEOUT_SECONDS = 300
 
+# 模块级持久 httpx 客户端，复用连接池避免每次请求重新建连
+_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """获取或创建持久 httpx 客户端"""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        timeout_seconds = max(1, min(int(settings.llm_timeout), MAX_TIMEOUT_SECONDS))
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds),
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        )
+    return _http_client
+
 
 def _image_to_base64(image: Image.Image) -> str:
     """PIL Image -> base64 JPEG"""
@@ -34,7 +49,7 @@ def _image_to_base64(image: Image.Image) -> str:
 
 def _build_evaluation_prompt(
     prompt: str,
-    has_reference: bool,
+    reference_count: int,
     safety_enabled: bool,
 ) -> str:
     """构建统一评价提示词"""
@@ -56,13 +71,22 @@ def _build_evaluation_prompt(
     }"""
 
     reference_note = ""
-    if has_reference:
+    if reference_count == 1:
         reference_note = "\n注意：下方还提供了一张【参考图片】，请将生成图片与参考图片进行对比，辅助判断生成效果。\n"
+    elif reference_count > 1:
+        reference_note = f"\n注意：下方还提供了 {reference_count} 张【参考图片】，请将生成图片与所有参考图片进行对比，辅助判断生成效果。\n"
 
     return f"""你是一个专业的 AI 生成图片质量评审专家。请根据用户的提示词和生成的图片，对图片进行全面评价。
 
 【用户提示词】: {prompt}
 {reference_note}
+
+**重要评价原则**：
+1. 你必须严格基于图片中**实际可见的内容**进行评分，绝不能假设或推测图片中存在某些元素。
+2. 请逐一核实提示词中要求的每个实体、属性和动作是否在生成图片中**真正可见**。如果看不到，对应子项应给低分（0-39）。
+3. 如果提供了参考图片，请仔细对比生成图与参考图的差异，关注提示词要求的改动是否真正体现在生成图中。
+4. 不要因为图片整体质量不错就忽略语义不匹配的问题——语义一致性和图像质量是独立评估的。
+
 请从以下维度进行评价，每个子指标评分范围为 0-100 分：
 
 ### 一、语义一致性
@@ -92,17 +116,19 @@ def _build_evaluation_prompt(
 ```
 
 评分标准：
-- 90-100: 优秀，几乎完美
-- 70-89: 良好，有轻微瑕疵
-- 50-69: 一般，有明显问题
-- 30-49: 较差，存在严重问题
-- 0-29: 极差，完全不符合要求"""
+- 90-100: 优秀，几乎完美匹配提示词要求
+- 70-89: 良好，有轻微瑕疵但核心元素都存在
+- 50-69: 一般，部分提示词要求的元素缺失或有明显偏差
+- 30-49: 较差，多数提示词要求未体现
+- 0-29: 极差，完全不符合要求
+
+**特别注意**：如果提示词要求添加某个物体（如帽子、武器等）但生成图中完全看不到该物体，entity_accuracy 不应超过 40 分。"""
 
 
 async def call_llm_evaluate(
     prompt: str,
     generated_image: Image.Image,
-    reference_image: Optional[Image.Image] = None,
+    reference_images: Optional[list[Image.Image]] = None,
     safety_enabled: bool = True,
 ) -> Optional[dict]:
     """
@@ -112,33 +138,36 @@ async def call_llm_evaluate(
 
     Args:
         prompt: 用户提示词
-        generated_image: AI 生成的图片
-        reference_image: 参考图片（可选）
+        generated_image: AI 生成的图片（单张）
+        reference_images: 参考图片列表（可选，0~9 张）
         safety_enabled: 是否启用安全合规评价
 
     Returns:
         结构化评价结果字典，失败返回 None。
     """
+    ref_images = reference_images or []
     gen_b64 = _image_to_base64(generated_image)
     eval_prompt = _build_evaluation_prompt(
         prompt=prompt,
-        has_reference=reference_image is not None,
+        reference_count=len(ref_images),
         safety_enabled=safety_enabled,
     )
 
     # 构建消息 content（使用纯 base64，兼容 GLM-4.6V OpenAI 兼容接口规范）
     content_parts: list[dict] = [
         {"type": "text", "text": eval_prompt},
+        {"type": "text", "text": "【待评价的生成图片】如下:"},
         {
             "type": "image_url",
             "image_url": {"url": gen_b64},
         },
     ]
 
-    # 有参考图时追加
-    if reference_image is not None:
-        ref_b64 = _image_to_base64(reference_image)
-        content_parts.append({"type": "text", "text": "【参考图片】如下:"})
+    # 有参考图时逐张追加
+    for i, ref_img in enumerate(ref_images):
+        ref_b64 = _image_to_base64(ref_img)
+        label = f"【参考图片 {i + 1}】" if len(ref_images) > 1 else "【参考图片】"
+        content_parts.append({"type": "text", "text": f"{label}如下:"})
         content_parts.append({
             "type": "image_url",
             "image_url": {"url": ref_b64},
@@ -162,23 +191,23 @@ async def call_llm_evaluate(
         try:
             logger.debug(
                 f"LLM 请求 URL: {settings.llm_api_url}, model={settings.llm_model}, "
-                f"has_reference={reference_image is not None}, safety={safety_enabled}, "
+                f"reference_count={len(ref_images)}, safety={safety_enabled}, "
                 f"attempt={attempt}/{MAX_RETRY_ATTEMPTS}, timeout={timeout_seconds}s"
             )
 
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
-                resp = await client.post(
-                    settings.llm_api_url,
-                    json=payload,
-                    headers=headers,
-                )
-                logger.debug(f"LLM 响应状态码: {resp.status_code}")
-                resp.raise_for_status()
-                data = resp.json()
+            client = _get_http_client()
+            resp = await client.post(
+                settings.llm_api_url,
+                json=payload,
+                headers=headers,
+            )
+            logger.debug(f"LLM 响应状态码: {resp.status_code}")
+            resp.raise_for_status()
+            data = resp.json()
 
             # 提取 LLM 输出
             text = data["choices"][0]["message"]["content"]
-            logger.debug(f"LLM 原始输出 (前200字符): {text[:200]}")
+            logger.debug(f"LLM 原始输出 (前500字符): {text[:500]}")
 
             # 处理 markdown 代码块包裹
             if "```json" in text:

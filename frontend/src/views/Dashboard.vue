@@ -91,6 +91,7 @@
 import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import * as echarts from 'echarts'
 import { listResults } from '@/api'
+import { scoreColor, verdictTag, verdictLabel, formatTime } from '@/composables/useEvaluation'
 
 const stats = ref({
   today_count: 0,
@@ -108,25 +109,6 @@ const trendChartRef = ref(null)
 let verdictChart = null
 let dimensionChart = null
 let trendChart = null
-
-function scoreColor(score) {
-  if (score >= 80) return '#67C23A'
-  if (score >= 60) return '#E6A23C'
-  return '#F56C6C'
-}
-
-function verdictTag(v) {
-  return { adopt: 'success', reject: 'danger', warning: 'warning' }[v] || 'info'
-}
-
-function verdictLabel(v) {
-  return { adopt: '采用', reject: '不采用', warning: '警告' }[v] || v
-}
-
-function formatTime(t) {
-  if (!t) return ''
-  return new Date(t).toLocaleString('zh-CN')
-}
 
 async function loadData() {
   try {

@@ -139,6 +139,7 @@ import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { createBatchEvaluation, listTasks as apiListTasks, listConfigs, exportTaskExcel } from '@/api'
+import { statusTag, statusLabel, formatTime } from '@/composables/useEvaluation'
 
 const router = useRouter()
 
@@ -156,6 +157,7 @@ const pageSize = 10
 const taskTotal = ref(0)
 
 let pollTimer = null
+let pollStoppedNotified = false  // 避免重复提示
 
 function addImage() {
   images.value.push({ prompt: '', generated_image_url: '', reference_image_url: '' })
@@ -194,6 +196,7 @@ async function handleSubmit() {
     jsonText.value = ''
     jsonParsed.value = false
     loadTasks()
+    restartPoll()  // 新任务提交后重启轮询
   } catch {
     ElMessage.error('创建失败')
   } finally {
@@ -206,9 +209,37 @@ async function loadTasks() {
     const res = await apiListTasks({ page: taskPage.value, page_size: pageSize })
     tasks.value = res.items || []
     taskTotal.value = res.total || 0
+
+    // 智能停止轮询: 当前页所有任务都是终态时停止
+    checkPollStop()
   } catch {
     // ignore
   }
+}
+
+/**
+ * 检查是否需要停止自动轮询。
+ * 条件: 当前页所有任务状态为 completed 或 failed。
+ */
+function checkPollStop() {
+  if (!pollTimer || !tasks.value.length) return
+  const allTerminal = tasks.value.every(
+    (t) => t.status === 'completed' || t.status === 'failed'
+  )
+  if (allTerminal && !pollStoppedNotified) {
+    clearInterval(pollTimer)
+    pollTimer = null
+    pollStoppedNotified = true
+  }
+}
+
+/**
+ * 提交新任务后，重新启动轮询
+ */
+function restartPoll() {
+  if (pollTimer) clearInterval(pollTimer)
+  pollStoppedNotified = false
+  pollTimer = setInterval(loadTasks, 5000)
 }
 
 function viewResults(task) {
@@ -235,17 +266,7 @@ function progressPct(row) {
   return Math.round(((row.completed_images + row.failed_images) / row.total_images) * 100)
 }
 
-function statusTag(s) {
-  return { pending: 'info', processing: '', completed: 'success', failed: 'danger' }[s] || 'info'
-}
-
-function statusLabel(s) {
-  return { pending: '等待中', processing: '处理中', completed: '已完成', failed: '失败' }[s] || s
-}
-
-function formatTime(t) {
-  return t ? new Date(t).toLocaleString('zh-CN') : ''
-}
+// statusTag, statusLabel, formatTime — 从 composable 导入
 
 onMounted(async () => {
   loadTasks()

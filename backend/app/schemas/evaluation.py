@@ -5,9 +5,9 @@ Pydantic Schema 定义
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ── 评价配置 ──
@@ -93,11 +93,57 @@ class ConfigResponse(BaseModel):
 # ── 评价请求/响应 ──
 
 class EvaluateRequest(BaseModel):
-    """实时评价请求"""
+    """实时评价请求 — 支持单图和多图两种模式
+
+    单图模式（向后兼容）:
+        generated_image_url: str
+        reference_image_url: Optional[str]
+
+    多图模式:
+        generated_image_urls: list[str]  (最多 9 张)
+        reference_image_urls: list[str]  (最多 9 张)
+
+    N 张生成图 → N 个独立评价结果（每个评价: 1 张生成图 + 所有参考图 + prompt）
+    """
     prompt: str = Field(..., description="输入提示词")
-    generated_image_url: str = Field(..., description="生成图片 URL 或路径")
-    reference_image_url: Optional[str] = Field(None, description="参考图片 URL 或路径")
+    media_type: str = Field("image", description="媒体类型: image, video, text")
+
+    # 单图模式（向后兼容）
+    generated_image_url: Optional[str] = Field(None, description="单张生成图片 URL 或路径")
+    reference_image_url: Optional[str] = Field(None, description="单张参考图片 URL 或路径")
+
+    # 多图模式
+    generated_image_urls: Optional[list[str]] = Field(None, description="多张生成图片 URL 列表（最多 9 张）", max_length=9)
+    reference_image_urls: Optional[list[str]] = Field(None, description="多张参考图片 URL 列表（最多 9 张）", max_length=9)
+
     config_id: Optional[int] = Field(None, description="评价配置 ID（不传则使用默认配置）")
+
+    @model_validator(mode="after")
+    def normalize_images(self):
+        """将单图/多图统一为 list 格式"""
+        # 生成图: 至少需要一张
+        if self.generated_image_urls:
+            pass  # 多图模式优先
+        elif self.generated_image_url:
+            self.generated_image_urls = [self.generated_image_url]
+        else:
+            raise ValueError("必须提供至少一张生成图片（generated_image_url 或 generated_image_urls）")
+
+        if len(self.generated_image_urls) > 9:
+            raise ValueError("生成图片最多 9 张")
+
+        # 参考图: 可选
+        if self.reference_image_urls:
+            pass
+        elif self.reference_image_url:
+            self.reference_image_urls = [self.reference_image_url]
+        else:
+            self.reference_image_urls = []
+
+        if len(self.reference_image_urls) > 9:
+            raise ValueError("参考图片最多 9 张")
+
+        return self
 
 
 class SubScore(BaseModel):
@@ -121,25 +167,13 @@ class SafetyDetail(BaseModel):
     ip_compliance: SubScore
 
 
-class PipelineScores(BaseModel):
-    """Pipeline 各模型原始分数"""
-    clip_score: Optional[float] = None
-    blip_nli_label: Optional[str] = None
-    blip_nli_score: Optional[float] = None
-    musiq_score: Optional[float] = None
-    ssim_score: Optional[float] = None
-    lpips_score: Optional[float] = None
-    nudenet_score: Optional[float] = None
-    hand_check: Optional[dict] = None
-    ocr_detections: Optional[dict] = None
-
-
 class EvaluateResponse(BaseModel):
-    """评价结果"""
+    """单张图片评价结果"""
     id: int
     prompt: str
-    generated_image_url: str
-    reference_image_url: Optional[str]
+    media_type: str = "image"
+    generated_image_url: str  # 当前评价的那张生成图
+    reference_image_urls: list[str] = []  # 所有参考图
 
     # 三大维度
     semantic_score: float
@@ -152,9 +186,6 @@ class EvaluateResponse(BaseModel):
     quality_detail: Optional[dict] = None
     safety_detail: Optional[dict] = None
 
-    # Pipeline 原始分数
-    pipeline_scores: Optional[dict] = None
-
     # 决策
     verdict: str  # adopt / reject / warning
     reject_reasons: Optional[str]
@@ -165,7 +196,6 @@ class EvaluateResponse(BaseModel):
 
     # 性能
     total_latency_ms: int
-    pipeline_latency: Optional[dict]
 
     # 时间
     created_at: Optional[datetime] = None
@@ -173,12 +203,40 @@ class EvaluateResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class MultiEvaluateResponse(BaseModel):
+    """多图评价结果（1 次提交返回 N 个评价）"""
+    task_id: int
+    total_images: int
+    results: list[EvaluateResponse]
+
+
 # ── 批量评价 ──
 
 class BatchImageItem(BaseModel):
     prompt: str
-    generated_image_url: str
+    generated_image_url: Optional[str] = None
     reference_image_url: Optional[str] = None
+    generated_image_urls: Optional[list[str]] = None
+    reference_image_urls: Optional[list[str]] = None
+
+    @model_validator(mode="after")
+    def normalize_images(self):
+        """统一为 list 格式"""
+        if self.generated_image_urls:
+            pass
+        elif self.generated_image_url:
+            self.generated_image_urls = [self.generated_image_url]
+        else:
+            raise ValueError("必须提供至少一张生成图片")
+
+        if self.reference_image_urls:
+            pass
+        elif self.reference_image_url:
+            self.reference_image_urls = [self.reference_image_url]
+        else:
+            self.reference_image_urls = []
+
+        return self
 
 
 class BatchEvaluateRequest(BaseModel):

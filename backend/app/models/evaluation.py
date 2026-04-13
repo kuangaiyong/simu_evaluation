@@ -35,6 +35,10 @@ class EvaluationTask(Base, TimestampMixin):
     task_type: Mapped[str] = mapped_column(
         Enum("realtime", "batch", name="task_type_enum"), nullable=False
     )
+    media_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="image", server_default="image",
+        comment="媒体类型: image, video, text"
+    )
     status: Mapped[str] = mapped_column(
         Enum("pending", "processing", "completed", "failed", name="task_status_enum"),
         nullable=False,
@@ -68,11 +72,17 @@ class EvaluationResult(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("evaluation_tasks.id"), nullable=True)
+    media_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="image", server_default="image",
+        comment="媒体类型: image, video, text"
+    )
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     generated_image_url: Mapped[str] = mapped_column(String(512), nullable=False)
     reference_image_url: Mapped[Optional[str]] = mapped_column(
         String(512), nullable=True
     )
+    # 多参考图支持（JSON 数组）
+    reference_image_urls: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
 
     # ── 三大维度评分 ──
     semantic_score: Mapped[Optional[float]] = mapped_column(

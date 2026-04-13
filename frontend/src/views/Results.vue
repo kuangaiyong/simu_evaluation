@@ -25,12 +25,18 @@
       </el-form>
 
       <!-- 结果表格 -->
-      <el-table :data="results" stripe style="width: 100%" v-loading="loading">
+      <div style="margin-bottom: 12px" v-if="selectedRows.length">
+        <el-button type="danger" size="small" @click="handleBatchDelete">
+          批量删除 ({{ selectedRows.length }})
+        </el-button>
+      </div>
+      <el-table :data="results" stripe style="width: 100%" v-loading="loading" @selection-change="handleSelectionChange">
+        <el-table-column type="selection" width="45" />
         <el-table-column prop="id" label="ID" width="70" />
         <el-table-column label="生成图片" width="100">
           <template #default="{ row }">
             <el-image
-              v-if="row.generated_image_url && !row.generated_image_url.startsWith('data:')"
+              v-if="row.generated_image_url"
               :src="row.generated_image_url"
               fit="cover"
               style="width: 60px; height: 60px; border-radius: 4px"
@@ -77,10 +83,13 @@
         <el-table-column prop="created_at" label="时间" width="170">
           <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="80" fixed="right">
+        <el-table-column label="操作" width="120" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" text size="small" @click="$router.push(`/results/${row.id}`)">
               详情
+            </el-button>
+            <el-button type="danger" text size="small" @click="handleDelete(row.id)">
+              删除
             </el-button>
           </template>
         </el-table-column>
@@ -88,11 +97,11 @@
 
       <!-- 分页 -->
       <el-pagination
-        v-if="total > pageSize"
+        v-if="total > 0"
         style="margin-top: 16px; justify-content: flex-end"
-        layout="total, prev, pager, next, sizes"
+        layout="total, sizes, prev, pager, next, jumper"
         :total="total"
-        :page-size="pageSize"
+        v-model:page-size="pageSize"
         :page-sizes="[10, 20, 50, 100]"
         v-model:current-page="page"
         @current-change="loadResults"
@@ -105,7 +114,9 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { listResults } from '@/api'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { listResults, deleteResult, batchDeleteResults } from '@/api'
+import { scoreColor, verdictTag, verdictLabel, formatTime } from '@/composables/useEvaluation'
 
 const route = useRoute()
 
@@ -121,6 +132,45 @@ const filters = ref({
   max_score: null,
   keyword: '',
 })
+
+const selectedRows = ref([])
+
+function handleSelectionChange(rows) {
+  selectedRows.value = rows
+}
+
+async function handleDelete(id) {
+  try {
+    await ElMessageBox.confirm('确定要删除这条评价结果吗？', '确认删除', {
+      type: 'warning',
+    })
+    await deleteResult(id)
+    ElMessage.success('删除成功')
+    loadResults()
+  } catch {
+    // 用户取消
+  }
+}
+
+async function handleBatchDelete() {
+  if (!selectedRows.value.length) {
+    return ElMessage.warning('请先选择要删除的结果')
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定要删除选中的 ${selectedRows.value.length} 条评价结果吗？`,
+      '批量删除',
+      { type: 'warning' }
+    )
+    const ids = selectedRows.value.map(r => r.id)
+    await batchDeleteResults(ids)
+    ElMessage.success(`成功删除 ${ids.length} 条`)
+    selectedRows.value = []
+    loadResults()
+  } catch {
+    // 用户取消
+  }
+}
 
 async function loadResults() {
   loading.value = true
@@ -160,24 +210,7 @@ function handleSizeChange(size) {
   loadResults()
 }
 
-function scoreColor(score) {
-  if (score == null) return '#c0c4cc'
-  if (score >= 80) return '#67C23A'
-  if (score >= 60) return '#E6A23C'
-  return '#F56C6C'
-}
-
-function verdictTag(v) {
-  return { adopt: 'success', reject: 'danger', warning: 'warning' }[v] || 'info'
-}
-
-function verdictLabel(v) {
-  return { adopt: '采用', reject: '不采用', warning: '警告' }[v] || v
-}
-
-function formatTime(t) {
-  return t ? new Date(t).toLocaleString('zh-CN') : ''
-}
+// scoreColor, verdictTag, verdictLabel, formatTime — 从 composable 导入
 
 onMounted(loadResults)
 </script>
