@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     max_upload_size_mb: int = 50
 
     # ── 多模态 LLM（统一评价引擎）──
+    # 供应商标识，影响兼容性行为（URL 补全、思考模式处理等）
+    # 可选值: zhipu | openai | qwen | vllm | custom
+    llm_provider: str = "openai"
     llm_api_url: str = "http://localhost:8080/v1/chat/completions"
     llm_api_key: str = ""
     llm_model: str = "default"

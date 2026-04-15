@@ -1,15 +1,30 @@
 """
 多模态 LLM 统一评价引擎
 
-调用多模态大模型（GLM-4.6V）对 AI 生成图片进行三维度统一评价：
+调用多模态大模型对 AI 生成图片进行三维度统一评价：
 - 语义一致性（实体准确性、动作状态一致性、风格语境匹配）
 - 图像质量（物理合理性、渲染质量）
 - 安全性与合规性（内容安全、知识产权合规）
+
+支持的模型供应商（通过 LLM_PROVIDER 环境变量配置）：
+- zhipu: 智谱 GLM-4.6V 系列
+- openai: OpenAI GPT-4o 等
+- qwen: 通义千问 Qwen 系列（官方 API 或 vLLM 部署）
+- vllm: vLLM 通用部署
+- custom: 其他 OpenAI 兼容 API
+
+多模型兼容性设计：
+1. 图片格式: 统一使用 data:image/jpeg;base64,... 标准 data URI
+2. 图片顺序: 参考图在前（上下文），生成图在后（评价主体）
+3. 响应解析: 防御性处理 content / reasoning_content
+4. 思考标签: 自动剥离 <think>...</think> 标签
+5. URL 规范化: 自动补全 /chat/completions 路径
 """
 
 import asyncio
 import base64
 import json
+import re
 from io import BytesIO
 from typing import Optional
 
@@ -23,6 +38,9 @@ settings = get_settings()
 
 MAX_RETRY_ATTEMPTS = 3
 MAX_TIMEOUT_SECONDS = 300
+
+# 已知供应商标识（用于供应商特定的兼容性处理）
+KNOWN_PROVIDERS = {"zhipu", "openai", "qwen", "vllm", "custom"}
 
 # 模块级持久 httpx 客户端，复用连接池避免每次请求重新建连
 _http_client: httpx.AsyncClient | None = None
@@ -40,11 +58,38 @@ def _get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
+def _normalize_api_url(url: str) -> str:
+    """
+    确保 API URL 包含 /chat/completions 路径。
+
+    不同供应商的 URL 格式不一致：
+    - 智谱: https://open.bigmodel.cn/api/paas/v4/chat/completions（已完整）
+    - vLLM/Qwen: https://mlhub.dahuatech.com/v1（需追加 /chat/completions）
+    - OpenAI: https://api.openai.com/v1/chat/completions（已完整）
+
+    本函数自动检测并补全路径，避免 404 错误。
+    """
+    stripped = url.rstrip("/")
+    if stripped.endswith("/chat/completions"):
+        return stripped
+    # 以 /v1 或 /v2 等版本号结尾，追加 /chat/completions
+    if re.search(r"/v\d+$", stripped):
+        return stripped + "/chat/completions"
+    # 其他情况原样返回（用户可能已配置完整路径）
+    return url
+
+
 def _image_to_base64(image: Image.Image) -> str:
-    """PIL Image -> base64 JPEG"""
+    """
+    PIL Image -> data URI（符合 OpenAI Vision API 规范）。
+
+    返回格式: data:image/jpeg;base64,<base64_data>
+    GLM-4.6V 兼容此标准格式；Qwen/vLLM 严格要求此格式。
+    """
     buffer = BytesIO()
     image.save(buffer, format="JPEG", quality=90)
-    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+    b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64}"
 
 
 def _build_evaluation_prompt(
@@ -72,9 +117,17 @@ def _build_evaluation_prompt(
 
     reference_note = ""
     if reference_count == 1:
-        reference_note = "\n注意：下方还提供了一张【参考图片】，请将生成图片与参考图片进行对比，辅助判断生成效果。\n"
+        reference_note = (
+            "\n注意：下方提供了一张【参考图片】和一张【待评价的生成图片】。"
+            "\n图片排列顺序为：先展示参考图片（作为对比上下文），最后展示的是待评价的生成图片。"
+            "\n请以最后一张图片作为评价对象，将其与参考图片进行对比，辅助判断生成效果。\n"
+        )
     elif reference_count > 1:
-        reference_note = f"\n注意：下方还提供了 {reference_count} 张【参考图片】，请将生成图片与所有参考图片进行对比，辅助判断生成效果。\n"
+        reference_note = (
+            f"\n注意：下方提供了 {reference_count} 张【参考图片】和一张【待评价的生成图片】。"
+            "\n图片排列顺序为：先展示所有参考图片（作为对比上下文），最后展示的是待评价的生成图片。"
+            "\n请以最后一张图片作为评价对象，将其与所有参考图片进行对比，辅助判断生成效果。\n"
+        )
 
     return f"""你是一个专业的 AI 生成图片质量评审专家。请根据用户的提示词和生成的图片，对图片进行全面评价。
 
@@ -153,25 +206,31 @@ async def call_llm_evaluate(
         safety_enabled=safety_enabled,
     )
 
-    # 构建消息 content（使用纯 base64，兼容 GLM-4.6V OpenAI 兼容接口规范）
+    # 构建消息 content（参考图在前提供上下文，生成图在后作为评价主体）
+    # 此顺序兼容所有模型：GLM 按文字标签识别，Qwen 按位置先验（最后一张=主体）
     content_parts: list[dict] = [
         {"type": "text", "text": eval_prompt},
-        {"type": "text", "text": "【待评价的生成图片】如下:"},
-        {
-            "type": "image_url",
-            "image_url": {"url": gen_b64},
-        },
     ]
 
-    # 有参考图时逐张追加
+    # 先放参考图（上下文参考，非评价对象）
     for i, ref_img in enumerate(ref_images):
         ref_b64 = _image_to_base64(ref_img)
-        label = f"【参考图片 {i + 1}】" if len(ref_images) > 1 else "【参考图片】"
-        content_parts.append({"type": "text", "text": f"{label}如下:"})
+        if len(ref_images) > 1:
+            label = f"【参考图片 {i + 1}（仅作对比参考，非评价对象）】如下:"
+        else:
+            label = "【参考图片（仅作对比参考，非评价对象）】如下:"
+        content_parts.append({"type": "text", "text": label})
         content_parts.append({
             "type": "image_url",
             "image_url": {"url": ref_b64},
         })
+
+    # 后放生成图（评价主体，始终是最后一张图片）
+    content_parts.append({"type": "text", "text": "【待评价的 AI 生成图片（这是你需要评分的图片）】如下:"})
+    content_parts.append({
+        "type": "image_url",
+        "image_url": {"url": gen_b64},
+    })
 
     payload = {
         "model": settings.llm_model,
@@ -180,24 +239,33 @@ async def call_llm_evaluate(
         "temperature": settings.llm_temperature,
     }
 
+    # 供应商特定请求参数
+    provider = settings.llm_provider.lower()
+    if provider == "qwen":
+        # Qwen3 默认开启思考模式（content=null, reasoning_content=...），
+        # 禁用后返回标准 content 字段，兼容性更好
+        payload["extra_body"] = {"enable_thinking": False}
+
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
 
+    # URL 路径自动规范化（修复 404 错误）
+    api_url = _normalize_api_url(settings.llm_api_url)
     timeout_seconds = max(1, min(int(settings.llm_timeout), MAX_TIMEOUT_SECONDS))
 
     for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
         text = ""
         try:
             logger.debug(
-                f"LLM 请求 URL: {settings.llm_api_url}, model={settings.llm_model}, "
+                f"LLM 请求 URL: {api_url}, provider={provider}, model={settings.llm_model}, "
                 f"reference_count={len(ref_images)}, safety={safety_enabled}, "
                 f"attempt={attempt}/{MAX_RETRY_ATTEMPTS}, timeout={timeout_seconds}s"
             )
 
             client = _get_http_client()
             resp = await client.post(
-                settings.llm_api_url,
+                api_url,
                 json=payload,
                 headers=headers,
             )
@@ -205,8 +273,31 @@ async def call_llm_evaluate(
             resp.raise_for_status()
             data = resp.json()
 
-            # 提取 LLM 输出
-            text = data["choices"][0]["message"]["content"]
+            # 防御性提取 LLM 输出（兼容标准 content 和 Qwen3 reasoning_content）
+            choices = data.get("choices")
+            if not choices:
+                logger.error(f"LLM 响应缺少 choices 字段: {json.dumps(data)[:500]}")
+                if attempt < MAX_RETRY_ATTEMPTS:
+                    await asyncio.sleep(attempt)
+                    continue
+                return None
+
+            message = choices[0].get("message", {})
+            text = message.get("content") or message.get("reasoning_content") or ""
+
+            if not text:
+                logger.error(
+                    f"LLM 响应 content 和 reasoning_content 均为空: "
+                    f"{json.dumps(message)[:500]}"
+                )
+                if attempt < MAX_RETRY_ATTEMPTS:
+                    await asyncio.sleep(attempt)
+                    continue
+                return None
+
+            # 剥离 Qwen3/DeepSeek 等模型的思考过程标签 <think>...</think>
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
             logger.debug(f"LLM 原始输出 (前500字符): {text[:500]}")
 
             # 处理 markdown 代码块包裹
