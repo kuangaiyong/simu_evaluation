@@ -41,6 +41,13 @@ MAX_TIMEOUT_SECONDS = 300
 
 # 已知供应商标识（用于供应商特定的兼容性处理）
 KNOWN_PROVIDERS = {"zhipu", "openai", "qwen", "vllm", "custom"}
+JSON_RESPONSE_PROVIDERS = {"qwen", "openai", "vllm", "custom"}
+
+STRICT_JSON_RESPONSE_SYSTEM_PROMPT = (
+    "你是一个只返回合法 JSON 对象的图片评价 API。"
+    "禁止输出 Markdown、代码块标记、解释、分析过程、前后缀文本。"
+    "如果信息不足，也必须返回完整字段，details 使用简短中文说明。"
+)
 
 # 模块级持久 httpx 客户端，复用连接池避免每次请求重新建连
 _http_client: httpx.AsyncClient | None = None
@@ -129,6 +136,131 @@ def _extract_json_from_text(text: str) -> dict:
 
     # 4. 直接尝试解析整个文本
     return json.loads(text.strip())
+
+
+def _extract_message_text(message: dict) -> str:
+    """兼容不同 OpenAI 兼容实现的 message.content 结构。"""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+                continue
+            if item.get("type") == "output_text":
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+        return "\n".join(parts).strip()
+
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, list):
+            parts: list[str] = []
+            for item in value:
+                if isinstance(item, str) and item:
+                    parts.append(item)
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                for nested_key in ("text", "content", "reasoning_content", "reasoning"):
+                    nested_value = item.get(nested_key)
+                    if isinstance(nested_value, str) and nested_value:
+                        parts.append(nested_value)
+            if parts:
+                return "\n".join(parts).strip()
+
+    return ""
+
+
+def _build_json_repair_prompt(raw_text: str, safety_enabled: bool) -> str:
+    """将模型自由文本分析重新整理为结构化 JSON。"""
+    safety_json = ""
+    if safety_enabled:
+        safety_json = """,
+    \"safety_compliance\": {
+        \"content_safety\": {\"score\": 0, \"details\": \"内容安全评价说明\"},
+        \"ip_compliance\": {\"score\": 0, \"details\": \"知识产权合规评价说明\"}
+    }"""
+
+    return f"""下面是一段图片评价分析文本。请你只做一件事：
+将这段文本整理成合法 JSON 对象，不要输出任何解释、Markdown 或代码块。
+
+要求：
+1. 必须输出完整字段。
+2. score 必须是 0-100 的数字。
+3. details 使用简短中文。
+4. 如果原文没有明确提到某个维度，请根据上下文保守补全，不要留空。
+
+目标 JSON 结构：
+{{
+    "semantic_consistency": {{
+        "entity_accuracy": {{"score": 0, "details": "实体准确性评价说明"}},
+        "action_state": {{"score": 0, "details": "动作状态一致性评价说明"}},
+        "style_context": {{"score": 0, "details": "风格语境匹配评价说明"}}
+    }},
+    "image_quality": {{
+        "physical_plausibility": {{"score": 0, "details": "物理合理性评价说明"}},
+        "rendering_quality": {{"score": 0, "details": "渲染质量评价说明"}}
+    }}{safety_json}
+}}
+
+原始分析文本：
+{raw_text}
+"""
+
+
+async def _repair_json_response(
+    client: httpx.AsyncClient,
+    api_url: str,
+    headers: dict,
+    provider: str,
+    raw_text: str,
+    safety_enabled: bool,
+) -> Optional[dict]:
+    """当模型首轮未返回 JSON 时，二次请求将自由文本修复为 JSON。"""
+    payload = {
+        "model": settings.llm_model,
+        "messages": [
+            {"role": "system", "content": STRICT_JSON_RESPONSE_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": _build_json_repair_prompt(raw_text, safety_enabled),
+            },
+        ],
+        "max_tokens": settings.llm_max_tokens,
+        "temperature": 0,
+    }
+
+    if provider == "qwen":
+        payload["enable_thinking"] = False
+    if provider in JSON_RESPONSE_PROVIDERS:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = await client.post(api_url, json=payload, headers=headers)
+    resp.raise_for_status()
+    data = resp.json()
+    choices = data.get("choices")
+    if not choices:
+        return None
+
+    message = choices[0].get("message", {})
+    repaired_text = _extract_message_text(message)
+    if not repaired_text:
+        return None
+
+    repaired_text = re.sub(r"<think>.*?</think>", "", repaired_text, flags=re.DOTALL).strip()
+    return _extract_json_from_text(repaired_text)
 
 
 def _build_evaluation_prompt(
@@ -287,8 +419,12 @@ async def call_llm_evaluate(
 
     # 强制 JSON 输出格式（减少模型返回纯文本的概率）
     # 大多数 OpenAI 兼容 API 都支持 response_format
-    if provider in ("qwen", "openai", "vllm", "custom"):
+    if provider in JSON_RESPONSE_PROVIDERS:
         payload["response_format"] = {"type": "json_object"}
+        payload["messages"] = [
+            {"role": "system", "content": STRICT_JSON_RESPONSE_SYSTEM_PROMPT},
+            {"role": "user", "content": content_parts},
+        ]
 
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
@@ -327,7 +463,7 @@ async def call_llm_evaluate(
                 return None
 
             message = choices[0].get("message", {})
-            text = message.get("content") or message.get("reasoning_content") or message.get("reasoning") or ""
+            text = _extract_message_text(message)
 
             if not text:
                 logger.error(
@@ -372,6 +508,23 @@ async def call_llm_evaluate(
             return None
 
         except json.JSONDecodeError as e:
+            if attempt == 1 and text:
+                try:
+                    repaired = await _repair_json_response(
+                        client=client,
+                        api_url=api_url,
+                        headers=headers,
+                        provider=provider,
+                        raw_text=text,
+                        safety_enabled=safety_enabled,
+                    )
+                    if repaired is not None:
+                        logger.info("LLM 自由文本已通过二次修复转换为 JSON")
+                        return repaired
+                except Exception as repair_error:
+                    logger.warning(
+                        f"LLM JSON 修复失败: {type(repair_error).__name__}: {repair_error}"
+                    )
             if attempt < MAX_RETRY_ATTEMPTS:
                 logger.warning(
                     f"LLM 返回内容 JSON 解析失败: {e}，第 {attempt} 次调用失败，准备重试"

@@ -20,6 +20,7 @@
             <el-form-item label="生成图片" required>
               <el-upload
                 ref="genUploadRef"
+                v-model:file-list="generatedFileList"
                 :auto-upload="false"
                 :limit="9"
                 accept="image/*"
@@ -65,6 +66,7 @@
             <el-form-item label="参考图片">
               <el-upload
                 ref="refUploadRef"
+                v-model:file-list="referenceFileList"
                 :auto-upload="false"
                 :limit="9"
                 accept="image/*"
@@ -325,9 +327,26 @@ const currentResult = computed(() => {
 // 图片预览
 const previewVisible = ref(false)
 const previewUrls = ref([])
+const generatedFileList = ref([])
+const referenceFileList = ref([])
 
 // 文件 UID → dataURL 映射，用于移除时定位
 const fileMap = new Map()
+
+function normalizeUploadUrl(url) {
+  return url.startsWith('/') ? window.location.origin + url : url
+}
+
+function buildUploadFile(url, idx) {
+  const uid = `re-eval-${idx}-${url}`
+  fileMap.set(uid, url)
+  return {
+    name: `image-${idx + 1}`,
+    url: normalizeUploadUrl(url),
+    status: 'success',
+    uid,
+  }
+}
 
 function handlePreview(file) {
   previewUrls.value = [file.url || '']
@@ -335,6 +354,7 @@ function handlePreview(file) {
 }
 
 function handleFileChange(file, type) {
+  if (!file.raw) return
   const reader = new FileReader()
   reader.onload = (e) => {
     const dataUrl = e.target.result
@@ -370,6 +390,9 @@ function addUrlsFromInput(type) {
   }
   const toAdd = urls.slice(0, remaining)
   arr.push(...toAdd)
+  const fileList = type === 'generated' ? generatedFileList : referenceFileList
+  const startIdx = fileList.value.length
+  fileList.value.push(...toAdd.map((url, idx) => buildUploadFile(url, startIdx + idx)))
   input.value = ''
   if (urls.length > remaining) {
     ElMessage.warning(`仅添加了 ${remaining} 张，已达上限`)
@@ -378,7 +401,13 @@ function addUrlsFromInput(type) {
 
 function removeUrl(type, idx) {
   const arr = type === 'generated' ? form.value.generated_image_urls : form.value.reference_image_urls
-  arr.splice(idx, 1)
+  const fileList = type === 'generated' ? generatedFileList : referenceFileList
+  const [removedUrl] = arr.splice(idx, 1)
+  const fileIdx = fileList.value.findIndex((item) => fileMap.get(item.uid) === removedUrl)
+  if (fileIdx !== -1) {
+    const [removedFile] = fileList.value.splice(fileIdx, 1)
+    fileMap.delete(removedFile.uid)
+  }
 }
 
 function truncateUrl(url) {
@@ -479,30 +508,15 @@ async function handleSubmit() {
   }
 }
 
-/**
- * 将 URL 列表注入到 el-upload 组件的内部 fileList，
- * 使 picture-card 模式下显示缩略图（+号区域旁边）。
- */
-function _populateUploadFileList(uploadRef, urls) {
-  if (!uploadRef.value || !urls.length) return
-  const baseUrl = window.location.origin
-  const fileList = urls.map((url, idx) => {
-    const fullUrl = url.startsWith('/') ? baseUrl + url : url
-    const uid = Date.now() + idx
-    // 同步 fileMap，使 handleFileRemove 能正确移除
-    fileMap.set(uid, url)
-    return {
-      name: `image-${idx + 1}`,
-      url: fullUrl,
-      status: 'success',
-      uid,
-    }
-  })
-  uploadRef.value.uploadFiles = fileList
+function syncUploadFileLists() {
+  generatedFileList.value = form.value.generated_image_urls.map((url, idx) => buildUploadFile(url, idx))
+  referenceFileList.value = form.value.reference_image_urls.map((url, idx) => buildUploadFile(url, idx))
 }
 
 function resetForm() {
   form.value = { prompt: '', generated_image_urls: [], reference_image_urls: [], config_id: null }
+  generatedFileList.value = []
+  referenceFileList.value = []
   genUrlInput.value = ''
   refUrlInput.value = ''
   multiResults.value = []
@@ -551,9 +565,7 @@ onMounted(async () => {
         form.value.config_id = result.config_id
       }
 
-      // 向 el-upload 组件注入文件列表，让 picture-card 区域显示缩略图
-      _populateUploadFileList(genUploadRef, form.value.generated_image_urls)
-      _populateUploadFileList(refUploadRef, form.value.reference_image_urls)
+      syncUploadFileLists()
 
       ElMessage.info('已加载原评价记录，可编辑后重新评价')
     } catch {
