@@ -479,6 +479,28 @@ async function handleSubmit() {
   }
 }
 
+/**
+ * 将 URL 列表注入到 el-upload 组件的内部 fileList，
+ * 使 picture-card 模式下显示缩略图（+号区域旁边）。
+ */
+function _populateUploadFileList(uploadRef, urls) {
+  if (!uploadRef.value || !urls.length) return
+  const baseUrl = window.location.origin
+  const fileList = urls.map((url, idx) => {
+    const fullUrl = url.startsWith('/') ? baseUrl + url : url
+    const uid = Date.now() + idx
+    // 同步 fileMap，使 handleFileRemove 能正确移除
+    fileMap.set(uid, url)
+    return {
+      name: `image-${idx + 1}`,
+      url: fullUrl,
+      status: 'success',
+      uid,
+    }
+  })
+  uploadRef.value.uploadFiles = fileList
+}
+
 function resetForm() {
   form.value = { prompt: '', generated_image_urls: [], reference_image_urls: [], config_id: null }
   genUrlInput.value = ''
@@ -528,6 +550,10 @@ onMounted(async () => {
       if (result.config_id) {
         form.value.config_id = result.config_id
       }
+
+      // 向 el-upload 组件注入文件列表，让 picture-card 区域显示缩略图
+      _populateUploadFileList(genUploadRef, form.value.generated_image_urls)
+      _populateUploadFileList(refUploadRef, form.value.reference_image_urls)
 
       ElMessage.info('已加载原评价记录，可编辑后重新评价')
     } catch {

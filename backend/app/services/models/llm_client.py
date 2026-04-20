@@ -92,6 +92,45 @@ def _image_to_base64(image: Image.Image) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+def _extract_json_from_text(text: str) -> dict:
+    """
+    从 LLM 输出中提取 JSON 对象。
+
+    优先级：
+    1. ```json 代码块
+    2. ``` 代码块
+    3. 正则匹配最外层 {...}
+    4. 直接 json.loads
+
+    Raises:
+        json.JSONDecodeError: 无法从文本中提取有效 JSON
+    """
+    # 1. markdown ```json 代码块
+    if "```json" in text:
+        block = text.split("```json")[1].split("```")[0]
+        return json.loads(block.strip())
+
+    # 2. markdown ``` 代码块
+    if "```" in text:
+        block = text.split("```")[1].split("```")[0]
+        try:
+            return json.loads(block.strip())
+        except json.JSONDecodeError:
+            pass
+
+    # 3. 正则提取最外层 JSON 对象（处理模型返回纯文本+JSON混合内容）
+    match = re.search(r"\{[\s\S]*\}", text)
+    if match:
+        candidate = match.group(0)
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
+    # 4. 直接尝试解析整个文本
+    return json.loads(text.strip())
+
+
 def _build_evaluation_prompt(
     prompt: str,
     reference_count: int,
@@ -246,6 +285,11 @@ async def call_llm_evaluate(
         # 必须将 enable_thinking 放在顶层（非 extra_body 嵌套），否则 API 不识别
         payload["enable_thinking"] = False
 
+    # 强制 JSON 输出格式（减少模型返回纯文本的概率）
+    # 大多数 OpenAI 兼容 API 都支持 response_format
+    if provider in ("qwen", "openai", "vllm", "custom"):
+        payload["response_format"] = {"type": "json_object"}
+
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
@@ -300,13 +344,8 @@ async def call_llm_evaluate(
 
             logger.debug(f"LLM 原始输出 (前500字符): {text[:500]}")
 
-            # 处理 markdown 代码块包裹
-            if "```json" in text:
-                text = text.split("```json")[1].split("```")[0]
-            elif "```" in text:
-                text = text.split("```")[1].split("```")[0]
-
-            result = json.loads(text.strip())
+            # 从 LLM 输出中提取 JSON 对象
+            result = _extract_json_from_text(text)
             logger.info(f"LLM 统一评价调用成功，attempt={attempt}/{MAX_RETRY_ATTEMPTS}")
             return result
 
