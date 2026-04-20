@@ -37,7 +37,12 @@ async def load_image(url_or_path: str) -> Image.Image:
 
     # 本地路径
     path = Path(url_or_path)
-    if not path.is_absolute():
+
+    # /uploads/xxx.jpg 格式 → 映射到 upload_dir 下的实际文件
+    if url_or_path.startswith("/uploads/"):
+        filename = url_or_path.replace("/uploads/", "", 1)
+        path = Path(get_settings().upload_dir) / filename
+    elif not path.is_absolute():
         path = Path(get_settings().upload_dir) / url_or_path
 
     if not path.exists():

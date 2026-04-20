@@ -83,10 +83,13 @@
         <el-table-column prop="created_at" label="时间" width="170">
           <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" text size="small" @click="$router.push(`/results/${row.id}`)">
               详情
+            </el-button>
+            <el-button type="warning" text size="small" @click="handleReEvaluate(row)">
+              重新评价
             </el-button>
             <el-button type="danger" text size="small" @click="handleDelete(row.id)">
               删除
@@ -113,12 +116,13 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listResults, deleteResult, batchDeleteResults } from '@/api'
 import { scoreColor, verdictTag, verdictLabel, formatTime } from '@/composables/useEvaluation'
 
 const route = useRoute()
+const router = useRouter()
 
 const results = ref([])
 const loading = ref(false)
@@ -170,6 +174,10 @@ async function handleBatchDelete() {
   } catch {
     // 用户取消
   }
+}
+
+function handleReEvaluate(row) {
+  router.push({ path: '/evaluate', query: { re_evaluate: row.id } })
 }
 
 async function loadResults() {

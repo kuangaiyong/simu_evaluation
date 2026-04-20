@@ -242,9 +242,9 @@ async def call_llm_evaluate(
     # 供应商特定请求参数
     provider = settings.llm_provider.lower()
     if provider == "qwen":
-        # Qwen3 默认开启思考模式（content=null, reasoning_content=...），
-        # 禁用后返回标准 content 字段，兼容性更好
-        payload["extra_body"] = {"enable_thinking": False}
+        # Qwen3 默认开启思考模式（content=null, reasoning/reasoning_content=...），
+        # 必须将 enable_thinking 放在顶层（非 extra_body 嵌套），否则 API 不识别
+        payload["enable_thinking"] = False
 
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
@@ -276,19 +276,19 @@ async def call_llm_evaluate(
             # 防御性提取 LLM 输出（兼容标准 content 和 Qwen3 reasoning_content）
             choices = data.get("choices")
             if not choices:
-                logger.error(f"LLM 响应缺少 choices 字段: {json.dumps(data)[:500]}")
+                logger.error(f"LLM 响应缺少 choices 字段: {json.dumps(data, ensure_ascii=False)[:500]}")
                 if attempt < MAX_RETRY_ATTEMPTS:
                     await asyncio.sleep(attempt)
                     continue
                 return None
 
             message = choices[0].get("message", {})
-            text = message.get("content") or message.get("reasoning_content") or ""
+            text = message.get("content") or message.get("reasoning_content") or message.get("reasoning") or ""
 
             if not text:
                 logger.error(
                     f"LLM 响应 content 和 reasoning_content 均为空: "
-                    f"{json.dumps(message)[:500]}"
+                    f"{json.dumps(message, ensure_ascii=False)[:500]}"
                 )
                 if attempt < MAX_RETRY_ATTEMPTS:
                     await asyncio.sleep(attempt)

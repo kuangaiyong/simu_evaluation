@@ -4,7 +4,9 @@
       <!-- 左侧：输入表单 -->
       <el-col :span="10">
         <el-card>
-          <template #header>提交评价</template>
+          <template #header>
+            <span>{{ route.query.re_evaluate ? '重新评价' : '提交评价' }}</span>
+          </template>
           <el-form :model="form" label-width="100px" @submit.prevent="handleSubmit">
             <el-form-item label="提示词" required>
               <el-input
@@ -43,17 +45,19 @@
                     <el-button @click="addUrlsFromInput('generated')">添加</el-button>
                   </template>
                 </el-input>
-                <div v-if="form.generated_image_urls.length" class="url-tags">
-                  <el-tag
-                    v-for="(url, idx) in form.generated_image_urls"
-                    :key="'gen-' + idx"
-                    closable
-                    size="small"
-                    @close="removeUrl('generated', idx)"
-                    style="margin: 2px"
-                  >
-                    {{ truncateUrl(url) }}
-                  </el-tag>
+                <div v-if="form.generated_image_urls.length" class="url-preview-list">
+                  <div v-for="(url, idx) in form.generated_image_urls" :key="'gen-' + idx" class="url-preview-item">
+                    <el-image
+                      v-if="isImageUrl(url)"
+                      :src="url"
+                      fit="cover"
+                      class="url-preview-thumb"
+                      :preview-src-list="[url]"
+                      preview-teleported
+                    />
+                    <span v-else class="url-preview-text">{{ truncateUrl(url) }}</span>
+                    <el-icon class="url-preview-close" @click="removeUrl('generated', idx)"><Close /></el-icon>
+                  </div>
                 </div>
               </div>
             </el-form-item>
@@ -86,17 +90,19 @@
                     <el-button @click="addUrlsFromInput('reference')">添加</el-button>
                   </template>
                 </el-input>
-                <div v-if="form.reference_image_urls.length" class="url-tags">
-                  <el-tag
-                    v-for="(url, idx) in form.reference_image_urls"
-                    :key="'ref-' + idx"
-                    closable
-                    size="small"
-                    @close="removeUrl('reference', idx)"
-                    style="margin: 2px"
-                  >
-                    {{ truncateUrl(url) }}
-                  </el-tag>
+                <div v-if="form.reference_image_urls.length" class="url-preview-list">
+                  <div v-for="(url, idx) in form.reference_image_urls" :key="'ref-' + idx" class="url-preview-item">
+                    <el-image
+                      v-if="isImageUrl(url)"
+                      :src="url"
+                      fit="cover"
+                      class="url-preview-thumb"
+                      :preview-src-list="[url]"
+                      preview-teleported
+                    />
+                    <span v-else class="url-preview-text">{{ truncateUrl(url) }}</span>
+                    <el-icon class="url-preview-close" @click="removeUrl('reference', idx)"><Close /></el-icon>
+                  </div>
                 </div>
               </div>
             </el-form-item>
@@ -274,9 +280,10 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ElImageViewer } from 'element-plus'
-import { evaluateImage, evaluateImageStream, listConfigs } from '@/api'
+import { evaluateImage, evaluateImageStream, listConfigs, getResult } from '@/api'
 import {
   scoreColor,
   verdictTag,
@@ -285,6 +292,8 @@ import {
   qualityItems,
   safetyItems,
 } from '@/composables/useEvaluation'
+
+const route = useRoute()
 
 const form = ref({
   prompt: '',
@@ -375,6 +384,10 @@ function removeUrl(type, idx) {
 function truncateUrl(url) {
   if (url.startsWith('data:')) return 'data:image...(本地上传)'
   return url.length > 40 ? url.slice(0, 37) + '...' : url
+}
+
+function isImageUrl(url) {
+  return url.startsWith('data:image/') || url.startsWith('/uploads/') || url.startsWith('http')
 }
 
 // 子维度配置 — 从 composable 导入
@@ -491,6 +504,36 @@ onMounted(async () => {
   } catch {
     // 配置接口可能未就绪
   }
+
+  // 重新评价：从评价结果页跳转过来，回填表单
+  const reEvalId = route.query.re_evaluate
+  if (reEvalId) {
+    try {
+      const result = await getResult(reEvalId)
+      form.value.prompt = result.prompt || ''
+
+      // 回填生成图片 URL
+      if (result.generated_image_url) {
+        form.value.generated_image_urls = [result.generated_image_url]
+      }
+
+      // 回填参考图片 URL
+      const refUrls = result.reference_image_urls || []
+      if (!refUrls.length && result.reference_image_url) {
+        refUrls.push(result.reference_image_url)
+      }
+      form.value.reference_image_urls = refUrls
+
+      // 回填配置
+      if (result.config_id) {
+        form.value.config_id = result.config_id
+      }
+
+      ElMessage.info('已加载原评价记录，可编辑后重新评价')
+    } catch {
+      ElMessage.warning('加载原评价记录失败')
+    }
+  }
 })
 </script>
 
@@ -573,5 +616,50 @@ onMounted(async () => {
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
+}
+.url-preview-list {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.url-preview-item {
+  position: relative;
+  width: 80px;
+  height: 80px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.url-preview-thumb {
+  width: 100%;
+  height: 100%;
+}
+.url-preview-text {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 10px;
+  color: #909399;
+  padding: 4px;
+  word-break: break-all;
+  text-align: center;
+}
+.url-preview-close {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  cursor: pointer;
+  background: rgba(0,0,0,0.5);
+  color: #fff;
+  border-radius: 50%;
+  padding: 2px;
+  font-size: 12px;
+  z-index: 1;
+}
+.url-preview-close:hover {
+  background: rgba(220,53,69,0.8);
 }
 </style>
