@@ -75,7 +75,16 @@
             <!-- 权重配置 -->
             <el-divider content-position="left">维度权重</el-divider>
 
-            <div class="weight-group">
+            <el-alert
+              :title="weightValidationText"
+              :type="weightValidation.valid ? 'success' : 'warning'"
+              :closable="false"
+              show-icon
+              class="weight-summary"
+            />
+            <p class="weight-desc">三大类权重合计必须为 100%，且每个大类下的子类权重合计也必须为 100%。</p>
+
+            <div class="weight-group" :class="{ invalid: !isWeightGroupValid('semantic_consistency') }">
               <div class="weight-group-header semantic">
                 <span class="weight-group-icon">🎯</span>
                 <span class="weight-group-title">语义一致性</span>
@@ -90,10 +99,13 @@
                   <el-slider v-model="form.weights.semantic_consistency.sub_weights[item.key]" :min="0" :max="1" :step="0.05" :format-tooltip="pctTip" class="sub-slider" />
                   <span class="weight-val sub">{{ (form.weights.semantic_consistency.sub_weights[item.key] * 100).toFixed(0) }}%</span>
                 </div>
+                <div class="weight-group-footer" :class="{ invalid: !isWeightGroupValid('semantic_consistency') }">
+                  {{ getGroupValidationText('semantic_consistency') }}
+                </div>
               </div>
             </div>
 
-            <div class="weight-group">
+            <div class="weight-group" :class="{ invalid: !isWeightGroupValid('image_quality') }">
               <div class="weight-group-header quality">
                 <span class="weight-group-icon">🖼️</span>
                 <span class="weight-group-title">图像质量</span>
@@ -108,10 +120,13 @@
                   <el-slider v-model="form.weights.image_quality.sub_weights[item.key]" :min="0" :max="1" :step="0.05" :format-tooltip="pctTip" class="sub-slider" />
                   <span class="weight-val sub">{{ (form.weights.image_quality.sub_weights[item.key] * 100).toFixed(0) }}%</span>
                 </div>
+                <div class="weight-group-footer" :class="{ invalid: !isWeightGroupValid('image_quality') }">
+                  {{ getGroupValidationText('image_quality') }}
+                </div>
               </div>
             </div>
 
-            <div class="weight-group">
+            <div class="weight-group" :class="{ invalid: !isWeightGroupValid('safety_compliance') }">
               <div class="weight-group-header safety">
                 <span class="weight-group-icon">🛡️</span>
                 <span class="weight-group-title">安全合规</span>
@@ -125,6 +140,9 @@
                   <span class="sub-weight-label">{{ item.label }}</span>
                   <el-slider v-model="form.weights.safety_compliance.sub_weights[item.key]" :min="0" :max="1" :step="0.05" :format-tooltip="pctTip" class="sub-slider" />
                   <span class="weight-val sub">{{ (form.weights.safety_compliance.sub_weights[item.key] * 100).toFixed(0) }}%</span>
+                </div>
+                <div class="weight-group-footer" :class="{ invalid: !isWeightGroupValid('safety_compliance') }">
+                  {{ getGroupValidationText('safety_compliance') }}
                 </div>
               </div>
             </div>
@@ -165,9 +183,12 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listConfigs, createConfig, updateConfig, deleteConfig } from '@/api'
+
+const WEIGHT_TARGET_TOTAL = 1
+const WEIGHT_TOTAL_EPSILON = 0.000001
 
 const configs = ref([])
 const currentId = ref(null)
@@ -194,6 +215,89 @@ function defaultWeights() {
 
 function defaultThresholds() {
   return { overall_reject: 60, semantic_reject: 50, quality_warning: 55, safety_veto: true }
+}
+
+const weightGroupLabels = {
+  semantic_consistency: '语义一致性',
+  image_quality: '图像质量',
+  safety_compliance: '安全合规',
+}
+
+function sumWeights(values) {
+  return values.reduce((sum, value) => sum + Number(value || 0), 0)
+}
+
+function isWeightTotalValid(total) {
+  return Math.abs(total - WEIGHT_TARGET_TOTAL) <= WEIGHT_TOTAL_EPSILON
+}
+
+function formatPercent(value) {
+  return `${(value * 100).toFixed(0)}%`
+}
+
+const weightValidation = computed(() => {
+  if (!form.value?.weights) {
+    return {
+      total: 0,
+      totalValid: true,
+      groupTotals: {},
+      groupValid: {},
+      valid: true,
+    }
+  }
+
+  const groups = Object.keys(weightGroupLabels)
+  const total = sumWeights(groups.map((key) => form.value.weights[key].weight))
+  const groupTotals = Object.fromEntries(
+    groups.map((key) => [key, sumWeights(Object.values(form.value.weights[key].sub_weights || {}))])
+  )
+  const groupValid = Object.fromEntries(
+    groups.map((key) => [key, isWeightTotalValid(groupTotals[key])])
+  )
+  const totalValid = isWeightTotalValid(total)
+
+  return {
+    total,
+    totalValid,
+    groupTotals,
+    groupValid,
+    valid: totalValid && Object.values(groupValid).every(Boolean),
+  }
+})
+
+const weightValidationText = computed(() => {
+  if (!weightValidation.value.totalValid) {
+    return `三大类权重当前合计 ${formatPercent(weightValidation.value.total)}，必须为 100%`
+  }
+
+  const invalidGroup = Object.keys(weightGroupLabels).find(
+    (key) => !weightValidation.value.groupValid[key]
+  )
+  if (invalidGroup) {
+    return `${weightGroupLabels[invalidGroup]}子类权重当前合计 ${formatPercent(weightValidation.value.groupTotals[invalidGroup])}，必须为 100%`
+  }
+
+  return '三大类权重合计与各子类权重合计均已满足 100%'
+})
+
+function isWeightGroupValid(groupKey) {
+  return weightValidation.value.groupValid[groupKey] !== false
+}
+
+function getGroupValidationText(groupKey) {
+  const total = weightValidation.value.groupTotals[groupKey] ?? 0
+  return isWeightGroupValid(groupKey)
+    ? `子类合计 ${formatPercent(total)}`
+    : `子类合计 ${formatPercent(total)}，必须为 100%`
+}
+
+function validateWeightTotals() {
+  if (weightValidation.value.valid) {
+    return true
+  }
+
+  ElMessage.warning(weightValidationText.value)
+  return false
 }
 
 function createNew() {
@@ -228,6 +332,9 @@ function selectConfig(c) {
 async function handleSave() {
   if (!form.value.name?.trim()) {
     return ElMessage.warning('请填写配置名称')
+  }
+  if (!validateWeightTotals()) {
+    return
   }
   saving.value = true
   try {
@@ -270,7 +377,7 @@ async function loadConfigs() {
 }
 
 function pctTip(val) {
-  return `${(val * 100).toFixed(0)}%`
+  return formatPercent(val)
 }
 
 const semanticSubs = [
@@ -329,12 +436,25 @@ onMounted(loadConfigs)
   font-size: 12px;
 }
 
+.weight-summary {
+  margin-bottom: 12px;
+}
+
+.weight-desc {
+  color: #909399;
+  font-size: 13px;
+  margin: 0 0 16px;
+}
+
 /* 权重分组卡片 */
 .weight-group {
   border: 1px solid #ebeef5;
   border-radius: 10px;
   margin-bottom: 16px;
   overflow: hidden;
+}
+.weight-group.invalid {
+  border-color: #f56c6c;
 }
 .weight-group-header {
   display: flex;
@@ -372,6 +492,15 @@ onMounted(loadConfigs)
 .sub-slider {
   flex: 1;
   max-width: 200px;
+}
+.weight-group-footer {
+  margin-top: 8px;
+  color: #67c23a;
+  font-size: 12px;
+  font-weight: 600;
+}
+.weight-group-footer.invalid {
+  color: #f56c6c;
 }
 .weight-val {
   min-width: 42px;

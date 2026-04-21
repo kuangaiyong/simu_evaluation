@@ -10,6 +10,23 @@ from typing import Optional, Union
 from pydantic import BaseModel, Field, model_validator
 
 
+WEIGHT_TARGET_TOTAL = 1.0
+WEIGHT_TOTAL_EPSILON = 1e-6
+
+
+def _format_weight_percent(total: float) -> str:
+    percentage = total * 100
+    if percentage.is_integer():
+        return f"{int(percentage)}%"
+    return f"{percentage:.2f}%"
+
+
+def _ensure_weight_total(label: str, total: float) -> None:
+    if abs(total - WEIGHT_TARGET_TOTAL) <= WEIGHT_TOTAL_EPSILON:
+        return
+    raise ValueError(f"{label}权重合计必须为100%，当前为{_format_weight_percent(total)}")
+
+
 # ── 评价配置 ──
 
 class SubWeights(BaseModel):
@@ -46,6 +63,20 @@ class WeightsConfig(BaseModel):
         weight=0.20,
         sub_weights={"content_safety": 0.60, "ip_compliance": 0.40},
     )
+
+    @model_validator(mode="after")
+    def validate_weight_totals(self):
+        dimension_map = {
+            "语义一致性": self.semantic_consistency,
+            "图像质量": self.image_quality,
+            "安全合规": self.safety_compliance,
+        }
+
+        _ensure_weight_total("三大类", sum(item.weight for item in dimension_map.values()))
+        for label, item in dimension_map.items():
+            _ensure_weight_total(f"{label}子类", sum(item.sub_weights.values()))
+
+        return self
 
 
 class ThresholdsConfig(BaseModel):
